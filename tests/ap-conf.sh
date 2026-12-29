@@ -159,11 +159,11 @@ rm -f "$OM/iap2/band_24"; FELL_24=""
     # Non-EU automatic default stays VHT80
     rm -f "$OM/iap2/vht80" "$IAP2_EU_RADIO"
     ! no_vht_wanted && ! ht40_only_wanted || exit 30
-    # Route tuning sets rto_min 80ms + ssthresh 64
+    # Route tuning sets rto_min 180ms + ssthresh 64
     ip() { echo "ip $*" >> "$TMP/ip.calls"; }
     : > "$TMP/ip.calls"
     ap_route_tune
-    grep -qx 'ip route replace 10.42.0.0/24 dev wlan0 proto kernel scope link src 10.42.0.1 rto_min 80ms ssthresh 64' "$TMP/ip.calls" || exit 31
+    grep -qx 'ip route replace 10.42.0.0/24 dev wlan0 proto kernel scope link src 10.42.0.1 rto_min 180ms ssthresh 64' "$TMP/ip.calls" || exit 31
 ) || fail "EU HT20 default / scan_freq / route tuning failed (rc=$?)"
 # ap_up says so in both places where it gives up on 5 GHz
 [ "$(grep -c 'FELL_24=1; ' "$SRC")" = 2 ] || fail "FELL_24 is not set twice"

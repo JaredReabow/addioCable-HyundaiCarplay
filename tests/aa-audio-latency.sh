@@ -157,7 +157,8 @@ static void aap_track_audio_pipe(void *pipe) { (void)pipe; }
 
 static int fake_real_start_pipe(void *self) { (void)self; return 0; }
 static int g_deq_real_calls = 0;
-static uint8_t fake_real_deq_enc(void *self, void *out_vec) { (void)self; (void)out_vec; g_deq_real_calls++; return 1; }
+static uint8_t g_deq_ret = 1;
+static uint8_t fake_real_deq_enc(void *self, void *out_vec) { (void)self; (void)out_vec; g_deq_real_calls++; return g_deq_ret; }
 
 static ApStartPipeFn g_real_ap_start_pipe = fake_real_start_pipe;
 static ApDeqEncFn g_real_ap_deq_enc = fake_real_deq_enc;
@@ -169,8 +170,13 @@ static uint32_t g_test_flags = 0;
 static uint32_t aaw_flags_get(void) { return g_test_flags; }
 static int g_aaw_hooks_active = 1;
 static int g_aa_tcp_fd = 42;
-static int g_test_tcp_congested = 0;
-static int aaw_tcp_unacked_ge2(int fd) { (void)fd; return g_test_tcp_congested; }
+static uint32_t g_test_tcp_unacked = 0;
+static uint32_t g_test_tcp_retrans = 0;
+static int aaw_tcp_tx_busy(int fd)
+{
+	if (fd < 0) return 0;
+	return (g_test_tcp_unacked >= 1u || g_test_tcp_retrans > 0u) ? 1 : 0;
+}
 static int g_send_cfg_calls = 0;
 static void fake_real_msb_send_config(void *s, int st) { (void)s; (void)st; g_send_cfg_calls++; }
 static int g_ack_calls = 0;
@@ -228,6 +234,7 @@ typedef struct {
 	void    *player;
 	void    *pipe;
 	void    *queue;
+	int      had_frame;
 	int      rebuf_armed;
 	int      is_initial;
 	int      after_stale_flush;
@@ -325,10 +332,10 @@ int main(void)
 	assert(g_aap_rebuf_slots[0].rebuf_armed == 0);
 	assert(g_aap_rebuf_slots[0].target_rebuf_frames == 8);
 
-	/* Genuine live underruns (< 2500 ms) jump straight 8 -> 22 -> 28 -> 28 */
-	int expected_hold[] = { 8, 22, 28, 28 };
-	int expected_next[] = { 22, 28, 28, 28 };
-	for (int k = 0; k < 4; k++) {
+	/* Genuine live underruns (<= 4000 ms) jump straight 8 -> 24 -> 30 -> 36 -> 36 */
+	int expected_hold[] = { 8, 24, 30, 36, 36 };
+	int expected_next[] = { 24, 30, 36, 36, 36 };
+	for (int k = 0; k < 5; k++) {
 		g_now_ms += 5000.0;
 		aaw_on_audio_queue_underrun(g_fake_queue, &media);
 		assert(g_aap_rebuf_slots[0].rebuf_armed == 1);
@@ -340,11 +347,11 @@ int main(void)
 		assert(g_aap_rebuf_slots[0].target_rebuf_frames == expected_next[k]);
 	}
 
-	/* Proactive Wi-Fi stall notification arms 22-frame cushion before any underrun */
+	/* Proactive Wi-Fi stall notification raises target to 24-frame cushion before any underrun */
 	aap_register_media_rebuf(&media, g_fake_pipe, g_fake_queue);
 	assert(g_aap_rebuf_slots[0].target_rebuf_frames == 8);
 	aap_note_wifi_stall();
-	assert(g_aap_rebuf_slots[0].target_rebuf_frames == 22);
+	assert(g_aap_rebuf_slots[0].target_rebuf_frames == 24);
 
 	/* Reset media slot and verify stale_flush + subsequent underrun do NOT step up target */
 	aap_register_media_rebuf(&media, g_fake_pipe, g_fake_queue);
@@ -400,13 +407,15 @@ int main(void)
 	aap_clear_rebuf_for_pipe_locked(g_fake_pipe);
 	assert(g_aap_rebuf_slots[0].player == NULL && g_aap_rebuf_slots[0].rebuf_armed == 0);
 
-	/* 3b. GstAudioConvert at AudioPlayer+0x108 (260128/260319/260820, #180): skips queue-only
-	 * max-size-* property & underrun signal, while still tuning appsrc/alsasink and arming Media rebuf. */
+	/* 3b. GstAudioConvert at AudioPlayer+0x108 (260128/260319/260820, #180/#61): skips queue-only
+	 * max-size-* property & underrun signal; real empty fn()==0 underruns arm recovery directly,
+	 * rebuild 24 -> 30 -> 36 across <=4000 ms scans, and resume fast at 8 frames after >4000 ms pause. */
 	g_gset_calls = 0;
 	g_gsig_calls = 0;
 	g_last_appsrc_max = 0;
 	g_last_queue_max = 0;
 	g_last_alsabuf_us = -1;
+	g_deq_ret = 1;
 	FakePlayer ac_media;
 	init_player(&ac_media, 48000u, 2u);
 	*(void **)(ac_media.raw + 0x108) = &g_fake_audioconvert_obj;
@@ -418,8 +427,75 @@ int main(void)
 	assert(g_aap_rebuf_slots[0].player == &ac_media);
 	assert(g_aap_rebuf_slots[0].rebuf_armed == 1);
 	assert(g_aap_rebuf_slots[0].target_rebuf_frames == 8);
+
+	/* Drain initial 8-frame cushion -> had_frame becomes 1 */
+	set_qlen(&ac_media, 8);
+	assert(aaw_hook_ap_dequeueEncodedFrame(&ac_media, NULL) == 1);
+	assert(g_aap_rebuf_slots[0].rebuf_armed == 0);
+	assert(g_aap_rebuf_slots[0].had_frame == 1);
+
+	/* Wi-Fi stall pre-raises target to 24 without pausing active frames; queue drain (fn()==0)
+	 * then arms rebuf_armed=1 directly without any GstQueue underrun signal. */
 	aap_note_wifi_stall();
-	assert(g_aap_rebuf_slots[0].target_rebuf_frames == 22);
+	assert(g_aap_rebuf_slots[0].target_rebuf_frames == 24);
+	assert(g_aap_rebuf_slots[0].rebuf_armed == 0);
+	g_now_ms += 5000.0;
+	g_deq_ret = 0;
+	assert(aaw_hook_ap_dequeueEncodedFrame(&ac_media, NULL) == 0);
+	assert(g_aap_rebuf_slots[0].rebuf_armed == 1);
+	assert(g_aap_rebuf_slots[0].had_frame == 0);
+
+	/* Refill after a 2.8 s S25 Ultra scan (<= 4000 ms): holds at 23, flushes at 24, steps next -> 30 */
+	g_deq_ret = 1;
+	g_now_ms += 2800.0;
+	set_qlen(&ac_media, 23);
+	assert(aaw_hook_ap_dequeueEncodedFrame(&ac_media, NULL) == 0);
+	set_qlen(&ac_media, 24);
+	assert(aaw_hook_ap_dequeueEncodedFrame(&ac_media, NULL) == 1);
+	assert(g_aap_rebuf_slots[0].rebuf_armed == 0);
+	assert(g_aap_rebuf_slots[0].had_frame == 1);
+	assert(g_aap_rebuf_slots[0].target_rebuf_frames == 30);
+
+	/* Second live scan underrun (3.2 s <= 4000 ms) via fn()==0 rebuilds 30 and steps next -> 36 */
+	g_now_ms += 5000.0;
+	g_deq_ret = 0;
+	assert(aaw_hook_ap_dequeueEncodedFrame(&ac_media, NULL) == 0);
+	assert(g_aap_rebuf_slots[0].rebuf_armed == 1);
+	g_deq_ret = 1;
+	g_now_ms += 3200.0;
+	set_qlen(&ac_media, 29);
+	assert(aaw_hook_ap_dequeueEncodedFrame(&ac_media, NULL) == 0);
+	set_qlen(&ac_media, 30);
+	assert(aaw_hook_ap_dequeueEncodedFrame(&ac_media, NULL) == 1);
+	assert(g_aap_rebuf_slots[0].target_rebuf_frames == 36);
+
+	/* User Pause (> 4000 ms idle after fn()==0): resumes fast at 8 frames (not 36) while keeping
+	 * target_rebuf_frames == 36 intact for the next live Wi-Fi scan! */
+	g_now_ms += 5000.0;
+	g_deq_ret = 0;
+	assert(aaw_hook_ap_dequeueEncodedFrame(&ac_media, NULL) == 0);
+	assert(g_aap_rebuf_slots[0].rebuf_armed == 1);
+	g_deq_ret = 1;
+	g_now_ms += 10000.0;
+	set_qlen(&ac_media, 7);
+	assert(aaw_hook_ap_dequeueEncodedFrame(&ac_media, NULL) == 0);
+	set_qlen(&ac_media, 8);
+	assert(aaw_hook_ap_dequeueEncodedFrame(&ac_media, NULL) == 1);
+	assert(g_aap_rebuf_slots[0].rebuf_armed == 0);
+	assert(g_aap_rebuf_slots[0].target_rebuf_frames == 36);
+
+	/* Next live scan (< 4000 ms) still rebuilds the full 36-frame cushion */
+	g_now_ms += 5000.0;
+	g_deq_ret = 0;
+	assert(aaw_hook_ap_dequeueEncodedFrame(&ac_media, NULL) == 0);
+	g_deq_ret = 1;
+	g_now_ms += 1500.0;
+	set_qlen(&ac_media, 35);
+	assert(aaw_hook_ap_dequeueEncodedFrame(&ac_media, NULL) == 0);
+	set_qlen(&ac_media, 36);
+	assert(aaw_hook_ap_dequeueEncodedFrame(&ac_media, NULL) == 1);
+	assert(g_aap_rebuf_slots[0].target_rebuf_frames == 36);
+
 	aap_clear_rebuf_for_pipe_locked(g_fake_pipe);
 	assert(g_aap_rebuf_slots[0].player == NULL);
 
@@ -437,8 +513,8 @@ int main(void)
 	assert(*(int32_t *)(asink + 0x20) == 1 && *(int32_t *)(asink + 0x28) == 4096);
 	assert(g_send_cfg_calls == 2);
 
-	/* 5. MediaSinkBase::ackFrames coalesces 8 video / 4 audio clean, holds during TCP congestion */
-	g_ack_calls = 0; g_ack_total_cnt = 0; g_test_tcp_congested = 0;
+	/* 5. MediaSinkBase::ackFrames coalesces 8 video / 4 audio clean, holds when tcpi_unacked >= 1 */
+	g_ack_calls = 0; g_ack_total_cnt = 0; g_test_tcp_unacked = 0; g_test_tcp_retrans = 0;
 	for (int i = 0; i < 7; i++) aaw_hook_msb_ackFrames(vsink, 1, 1);
 	assert(g_ack_calls == 0);
 	aaw_hook_msb_ackFrames(vsink, 1, 1);
@@ -449,15 +525,16 @@ int main(void)
 	aaw_hook_msb_ackFrames(asink, 2, 1);
 	assert(g_ack_calls == 2 && g_ack_last_sid == 2 && g_ack_last_cnt == 4);
 
-	/* Congested TCP holds up to 64 video ACKs so tp->packets_out stays < 4 */
-	g_test_tcp_congested = 1;
+	/* Even a single unacked TCP segment (tcpi_unacked == 1) holds up to 64 video ACKs so
+	 * packets_out stays < 4 and Linux 4.1 TCP_THIN_LINEAR_TIMEOUTS remains active. */
+	g_test_tcp_unacked = 1;
 	for (int i = 0; i < 63; i++) aaw_hook_msb_ackFrames(vsink, 1, 1);
 	assert(g_ack_calls == 2);
 	aaw_hook_msb_ackFrames(vsink, 1, 1);
 	assert(g_ack_calls == 3 && g_ack_last_cnt == 64);
 
 	/* Idle flush drains trailing pending ACKs once >= 150 ms old */
-	g_test_tcp_congested = 0;
+	g_test_tcp_unacked = 0;
 	aaw_hook_msb_ackFrames(vsink, 1, 3);
 	assert(g_ack_calls == 3);
 	aaw_ack_flush_idle(g_now_ms + 200.0);
@@ -474,7 +551,7 @@ int main(void)
 	g_test_flags = 0;
 	aaw_ack_reset_all();
 
-	puts("PASS: aa-audio-latency (16kHz voice stock, 48kHz 8->22->28 + stall arm, MediaSinkBase +0x28 & ackFrames coalescing)");
+	puts("PASS: aa-audio-latency (16kHz voice stock, 48kHz direct underrun 8->24->30->36, fast post-pause resume, unacked>=1 ACK hold)");
 	return 0;
 }
 EOF

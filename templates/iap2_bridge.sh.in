@@ -1085,11 +1085,12 @@ apply_wl_ap_pre(){   # apply_wl_ap_pre <is_5g: 1|0>
 # A 5 GHz attempt in the FOREGROUND with full debug output: -B daemonizes and drops stdout, which
 # is why run 8 showed no reason at all (the driver never even saw a start_ap). Full log -> stick.
 # Tighten 10.42.0.0/24 SoftAP route TCP metrics (Linux 4.1 tcp_init_metrics):
-#   - rto_min 80ms: cuts floor RTO from 200 ms -> 80 ms for faster post-scan recovery.
+#   - rto_min 180ms: stretches Linux 4.1's 6 linear thin-stream retries (TCP_LINEAR_RTO_MAX) to
+#     ~1.1-1.2 s so multi-band phone scans do not exhaust linear retries early into backoff=4 (1.7 s).
 #   - ssthresh 64: sets finite initial snd_ssthresh (< TCP_INFINITE_SSTHRESH) so thin-stream
 #     linear retransmit (tcp_thin_linear_timeouts) activates from the very first loss event.
 ap_route_tune(){
-  ip route replace 10.42.0.0/24 dev wlan0 proto kernel scope link src 10.42.0.1 rto_min 80ms ssthresh 64 2>/dev/null || true
+  ip route replace 10.42.0.0/24 dev wlan0 proto kernel scope link src 10.42.0.1 rto_min 180ms ssthresh 64 2>/dev/null || true
 }
 WPA5=$OM/iap2-wpa5.log
 ap_probe(){   # ap_probe <conf> <label>

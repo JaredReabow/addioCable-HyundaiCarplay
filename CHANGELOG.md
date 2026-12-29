@@ -6,6 +6,13 @@ Notable changes to `addioCable` (wireless CarPlay and Android Auto for Linux Gen
 
 - Aligns the stable All-in-One build guard with release publication: any hyphenated version is a pre-release, including `preview` suffixes. Stable tags refuse pre-release IONIQ Tools before its build and AIO packaging; pre-release tags can bundle them.
 
+## v1.2.105-beta4 (2026-12-29)
+
+- Wireless Android Auto multi-band Wi-Fi scan resilience (`#61`):
+  - Arms `AudioPlayer::dequeueEncodedFrame` cushion recovery directly when the 48 kHz Media frame list runs dry (`fn() == 0` after active playback) so adaptive rebuffering (`8 -> 24 -> 30 -> 36` frames, `~2.17 s` total cushion with `alsasink`) works on Gen5W_L `260128`/`260319`/`260820` where `AudioPlayer+0x108` is `GstAudioConvert` (`underrun-sig=n/a`), while capping resume thresholds back to `8` frames after `> 4 s` user pauses so Play responsiveness stays fast.
+  - Holds outbound `:5288` `MediaSinkBase::ackFrames` flushes whenever `tcpi_unacked >= 1` or a retransmit is active (`packets_out < 4`), keeping Linux 4.1 `TCP_THIN_LINEAR_TIMEOUTS` active alongside `PeriodicPing` frames.
+  - Tunes `10.42.0.0/24` `rto_min` from `80ms` to `180ms` (`ssthresh 64`) so Linux 4.1's 6 linear thin-stream retries span `~1.1-1.2 s` across full-band phone scans instead of exhausting linear retries early into `backoff=4` (`1.7 s`).
+
 ## v1.2.105-beta3 (2026-12-29)
 
 - Bundles `IONIQ Tools v2.9.0-beta4` (`ed70f90`) in the pre-release All-in-One USB packages (`#203`), and adds a CI guard ensuring stable `addioCable` tag builds refuse pre-release `IONIQ Tools` versions.

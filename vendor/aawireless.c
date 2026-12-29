@@ -105,10 +105,10 @@
 #define AAW_AUDIO_PERSIST_CONF    "/rw_data/om/iap2/aa_audio.conf"
 #define AAW_PREBUF_DEFAULT_FRAMES 4
 #define AAW_REBUF_INIT_FRAMES     8
-#define AAW_REBUF_STALL_FRAMES    22
+#define AAW_REBUF_STALL_FRAMES    24
 #define AAW_REBUF_STEP_FRAMES     6
-#define AAW_REBUF_MAX_FRAMES      28
-#define AAW_REBUF_LIVE_WINDOW_MS  2500.0
+#define AAW_REBUF_MAX_FRAMES      36
+#define AAW_REBUF_LIVE_WINDOW_MS  4000.0
 #define AAW_REBUF_STALE_FLUSH_MS  350.0
 #define AAW_ALSABUF_DEFAULT_MS    240
 
@@ -1232,8 +1232,11 @@ static void format_aa_tcp_info(int tfd, char *out, size_t cap)
 static void aap_note_wifi_stall(void);
 static void aaw_ack_flush_idle(double now_ms);
 
-/* Query kernel TCP_INFO on :5288 to detect Wi-Fi off-channel scan stalls or TX queue pressure. */
-static int aaw_tcp_unacked_ge2(int fd)
+/* Query kernel TCP_INFO on :5288 to detect Wi-Fi off-channel scan stalls or TX queue pressure.
+ * Hold outbound ACK flushes as soon as >= 1 segment is unacked or retransmitting so 1 in-flight ACK
+ * + 1..2 PeriodicPing/control frames stays < 4 (packets_out < 4 keeps Linux 4.1 TCP_THIN_LINEAR_TIMEOUTS
+ * active across the entire scan instead of triggering exponential backoff from retransmit #1). */
+static int aaw_tcp_tx_busy(int fd)
 {
 #ifdef TCP_INFO
 	if (fd < 0) return 0;
@@ -1241,8 +1244,8 @@ static int aaw_tcp_unacked_ge2(int fd)
 	memset(&ti, 0, sizeof(ti));
 	socklen_t tilen = sizeof(ti);
 	if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) == 0 &&
-	    tilen >= offsetof(struct tcp_info, tcpi_unacked) + sizeof(uint32_t)) {
-		return (ti.tcpi_unacked >= 2u) ? 1 : 0;
+	    tilen >= offsetof(struct tcp_info, tcpi_retrans) + sizeof(uint32_t)) {
+		return (ti.tcpi_unacked >= 1u || ti.tcpi_retrans > 0u || ti.tcpi_retransmits > 0u) ? 1 : 0;
 	}
 #else
 	(void)fd;
@@ -1259,8 +1262,8 @@ static int aaw_tcp_is_stalled_for_bulk(int fd)
 	socklen_t tilen = sizeof(ti);
 	if (getsockopt(fd, IPPROTO_TCP, TCP_INFO, &ti, &tilen) == 0 &&
 	    tilen >= offsetof(struct tcp_info, tcpi_last_data_recv) + sizeof(uint32_t)) {
-		if (ti.tcpi_unacked >= 2u || ti.tcpi_ca_state != 0u ||
-		    ti.tcpi_retransmits > 0u || ti.tcpi_last_data_recv >= 250u) {
+		if (ti.tcpi_unacked >= 1u || ti.tcpi_ca_state != 0u ||
+		    ti.tcpi_retrans > 0u || ti.tcpi_retransmits > 0u || ti.tcpi_last_data_recv >= 250u) {
 			return 1;
 		}
 	}
@@ -1320,7 +1323,8 @@ static void poll_aa_rx_heartbeat(int *rx_fd, uint64_t *rx_seq)
 					      (unsigned)ti.tcpi_last_data_recv, (unsigned)ti.tcpi_last_ack_recv);
 			}
 		}
-		if (ti.tcpi_state == TCP_ESTABLISHED && ti.tcpi_unacked < 2u) {
+		if (ti.tcpi_state == TCP_ESTABLISHED && ti.tcpi_unacked == 0u &&
+		    ti.tcpi_retrans == 0u && ti.tcpi_retransmits == 0u) {
 			aaw_ack_flush_idle(aaw_mono_ms());
 		}
 		if (ti.tcpi_state == TCP_ESTABLISHED &&
@@ -2038,7 +2042,7 @@ static void aaw_hook_msb_ackFrames(void *self, int session_id, uint32_t num_fram
 
 	int is_video = (*(const int32_t *)((const unsigned char *)self + 0x20) == 3) ? 1 : 0;
 	double now_ms = aaw_mono_ms();
-	int congested = aaw_tcp_unacked_ge2(tfd);
+	int congested = aaw_tcp_tx_busy(tfd);
 
 	int flush_prev = 0;
 	int prev_sid = 0;
@@ -2120,6 +2124,7 @@ typedef struct {
 	void    *player;
 	void    *pipe;
 	void    *queue;
+	int      had_frame;
 	int      rebuf_armed;
 	int      is_initial;
 	int      after_stale_flush;
@@ -2278,6 +2283,7 @@ static void aaw_on_audio_queue_underrun(void *queue, void *user_data)
 		if (g_aap_rebuf_slots[i].player == user_data &&
 		    g_aap_rebuf_slots[i].queue == queue) {
 			if (!g_aap_rebuf_slots[i].rebuf_armed) {
+				g_aap_rebuf_slots[i].had_frame = 0;
 				g_aap_rebuf_slots[i].rebuf_armed = 1;
 				g_aap_rebuf_slots[i].underrun_at_ms = now_ms;
 				g_aap_rebuf_slots[i].last_qlen = 0;
@@ -2307,6 +2313,7 @@ static void aap_register_media_rebuf(void *player, void *pipe, void *queue)
 	g_aap_rebuf_slots[slot].player = player;
 	g_aap_rebuf_slots[slot].pipe = pipe;
 	g_aap_rebuf_slots[slot].queue = queue;
+	g_aap_rebuf_slots[slot].had_frame = 0;
 	g_aap_rebuf_slots[slot].rebuf_armed = 1;
 	g_aap_rebuf_slots[slot].is_initial = 1;
 	g_aap_rebuf_slots[slot].after_stale_flush = 0;
@@ -2328,7 +2335,7 @@ static void aap_clear_rebuf_for_pipe_locked(void *pipe)
 	}
 }
 
-/* Arm 22-frame (1,179 ms) cushion proactively as soon as :5288 sees a Wi-Fi scan stall or retransmit. */
+/* Arm 24-frame (~1,286 ms) cushion proactively as soon as :5288 sees a Wi-Fi scan stall or retransmit. */
 static void aap_note_wifi_stall(void)
 {
 	pthread_mutex_lock(&g_aap_gst_mu);
@@ -2477,7 +2484,50 @@ static uint8_t aaw_hook_ap_dequeueEncodedFrame(void *self, void *out_vec)
 		}
 	}
 	pthread_mutex_unlock(&g_aap_gst_mu);
-	if (!armed || slot_idx < 0) return fn(self, out_vec);
+	if (slot_idx < 0) return fn(self, out_vec);
+
+	if (!armed) {
+		uint8_t got = fn(self, out_vec);
+		if (got != 0) {
+			if (!__atomic_load_n(&g_aap_rebuf_slots[slot_idx].had_frame, __ATOMIC_RELAXED)) {
+				__atomic_store_n(&g_aap_rebuf_slots[slot_idx].had_frame, 1, __ATOMIC_RELEASE);
+			}
+			return got;
+		}
+		if (!__atomic_load_n(&g_aap_rebuf_slots[slot_idx].had_frame, __ATOMIC_ACQUIRE)) {
+			return 0;
+		}
+		void **vt = aaw_vtv_audio_player();
+		if (!vt || *(void * const *)self != (void *)(vt + 2)) {
+			return 0;
+		}
+		int cfg_rebuf = AAW_REBUF_INIT_FRAMES;
+		int rebuf_explicit = 0;
+		aaw_read_audio_tuning(NULL, NULL, &cfg_rebuf, &rebuf_explicit);
+		uint8_t running = *(const uint8_t *)((const char *)self + 0xe8);
+		uint8_t stopping = *(const uint8_t *)((const char *)self + 0xe9);
+		uint8_t play_called = *(const uint8_t *)((const char *)self + 0xea);
+		void *main_loop = *(void * const *)((const char *)self + 0x128);
+		uint8_t eos_queued = *(const uint8_t *)((const char *)self + 0x13b);
+		uint8_t eos_frame_queued = *(const uint8_t *)((const char *)self + 0x175);
+		if ((!rebuf_explicit || cfg_rebuf > 0) && running != 0 && stopping == 0 &&
+		    play_called != 0 && main_loop != NULL && eos_queued == 0 && eos_frame_queued == 0) {
+			double now_ms = aaw_mono_ms();
+			pthread_mutex_lock(&g_aap_gst_mu);
+			if (g_aap_rebuf_slots[slot_idx].player == self &&
+			    !g_aap_rebuf_slots[slot_idx].rebuf_armed &&
+			    g_aap_rebuf_slots[slot_idx].had_frame) {
+				g_aap_rebuf_slots[slot_idx].had_frame = 0;
+				g_aap_rebuf_slots[slot_idx].rebuf_armed = 1;
+				g_aap_rebuf_slots[slot_idx].is_initial = 0;
+				g_aap_rebuf_slots[slot_idx].underrun_at_ms = now_ms;
+				g_aap_rebuf_slots[slot_idx].last_qlen = 0;
+				g_aap_rebuf_slots[slot_idx].last_growth_ms = 0.0;
+			}
+			pthread_mutex_unlock(&g_aap_gst_mu);
+		}
+		return 0;
+	}
 
 	void **vt = aaw_vtv_audio_player();
 	if (!vt || *(void * const *)self != (void *)(vt + 2)) {
@@ -2537,13 +2587,21 @@ static uint8_t aaw_hook_ap_dequeueEncodedFrame(void *self, void *out_vec)
 		if (sl->target_rebuf_frames < AAW_REBUF_INIT_FRAMES) {
 			sl->target_rebuf_frames = AAW_REBUF_INIT_FRAMES;
 		}
+		double since_underrun = (sl->underrun_at_ms > 0.0) ? (now_ms - sl->underrun_at_ms) : -1.0;
 		int target = rebuf_explicit ? cfg_rebuf : sl->target_rebuf_frames;
+		if (!rebuf_explicit && !sl->is_initial &&
+		    since_underrun > AAW_REBUF_LIVE_WINDOW_MS &&
+		    target > AAW_REBUF_INIT_FRAMES) {
+			/* Stream sat idle longer than a live Wi-Fi scan (user Pause -> Play): resume
+			 * quickly at the initial 8-frame threshold while preserving target_rebuf_frames
+			 * for future live Wi-Fi scan bursts. */
+			target = AAW_REBUF_INIT_FRAMES;
+		}
 		used_target = target;
-		next_target = target;
+		next_target = rebuf_explicit ? cfg_rebuf : sl->target_rebuf_frames;
 		if (qlen >= (size_t)target) {
 			int was_initial = sl->is_initial;
 			int was_stale = sl->after_stale_flush;
-			double since_underrun = (sl->underrun_at_ms > 0.0) ? (now_ms - sl->underrun_at_ms) : -1.0;
 			sl->rebuf_armed = 0;
 			sl->is_initial = 0;
 			sl->after_stale_flush = 0;
@@ -2590,7 +2648,11 @@ static uint8_t aaw_hook_ap_dequeueEncodedFrame(void *self, void *out_vec)
 		cpaac_log_ext("aaw-gst: rebuilt Media AudioPlayer Wi-Fi cushion (%zu/%d frames, next=%d) (#%u)",
 			      qlen, used_target, next_target, log_cnt);
 	}
-	return fn(self, out_vec);
+	uint8_t got = fn(self, out_vec);
+	if (got != 0) {
+		__atomic_store_n(&g_aap_rebuf_slots[slot_idx].had_frame, 1, __ATOMIC_RELEASE);
+	}
+	return got;
 }
 
 static int aaw_hook_vp_startPipeline(void *self)
