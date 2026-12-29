@@ -2,6 +2,10 @@
 
 Notable changes to `addioCable` (wireless CarPlay and Android Auto for Linux Gen5W_L head units). Older entries are in [docs/CHANGELOG-ARCHIVE.md](docs/CHANGELOG-ARCHIVE.md).
 
+## Unreleased
+
+- Aligns the stable All-in-One build guard with release publication: any hyphenated version is a pre-release, including `preview` suffixes. Stable tags refuse pre-release IONIQ Tools before its build and AIO packaging; pre-release tags can bundle them.
+
 ## v1.2.105-beta3 (2026-12-29)
 
 - Bundles `IONIQ Tools v2.9.0-beta4` (`ed70f90`) in the pre-release All-in-One USB packages (`#203`), and adds a CI guard ensuring stable `addioCable` tag builds refuse pre-release `IONIQ Tools` versions.
