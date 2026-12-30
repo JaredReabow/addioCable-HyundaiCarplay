@@ -1360,8 +1360,8 @@ if ( has_marker deploy || has_marker deploy-all ) && [ -d "$usb_root/iap2" ]; th
 	fi
 	if has_marker apsd-on; then : > /rw_data/om/iap2/apsd_on; open_smack /rw_data/om/iap2/apsd_on; consume_marker apsd-on; log "apsd-on with deploy"; fi
 	if has_marker apsd-off; then rm -f /rw_data/om/iap2/apsd_on; consume_marker apsd-off; log "apsd-off with deploy"; fi
-	if has_marker ampdu-stock; then : > /rw_data/om/iap2/ampdu_stock; open_smack /rw_data/om/iap2/ampdu_stock; consume_marker ampdu-stock; log "ampdu-stock with deploy (bulk 48/64 A-MPDU & TXBF)"; fi
-	if has_marker ampdu-lowlat; then rm -f /rw_data/om/iap2/ampdu_stock /rw_data/om/iap2/ampdu_txaggr_on; consume_marker ampdu-lowlat; log "ampdu-lowlat with deploy (low-latency RX A-MPDU + TX A-MPDU off)"; fi
+	if has_marker ampdu-stock; then rm -f /rw_data/om/iap2/ampdu_lowlat; : > /rw_data/om/iap2/ampdu_stock; open_smack /rw_data/om/iap2/ampdu_stock; consume_marker ampdu-stock; log "ampdu-stock with deploy (bulk 48/64 A-MPDU & TXBF)"; fi
+	if has_marker ampdu-lowlat; then rm -f /rw_data/om/iap2/ampdu_stock /rw_data/om/iap2/ampdu_txaggr_on; : > /rw_data/om/iap2/ampdu_lowlat; open_smack /rw_data/om/iap2/ampdu_lowlat; consume_marker ampdu-lowlat; log "ampdu-lowlat with deploy (opt-in low-latency RX A-MPDU + TX A-MPDU off)"; fi
 	if has_marker ampdu-txaggr-on; then : > /rw_data/om/iap2/ampdu_txaggr_on; open_smack /rw_data/om/iap2/ampdu_txaggr_on; consume_marker ampdu-txaggr-on; log "ampdu-txaggr-on with deploy"; fi
 	if has_marker ampdu-txaggr-off; then rm -f /rw_data/om/iap2/ampdu_txaggr_on; consume_marker ampdu-txaggr-off; log "ampdu-txaggr-off with deploy"; fi
 	if has_marker p2p-on; then : > /rw_data/om/iap2/p2p_on; open_smack /rw_data/om/iap2/p2p_on; consume_marker p2p-on; log "p2p-on with deploy"; fi
@@ -1655,16 +1655,16 @@ if has_marker max20037-sdp-off; then
 fi
 
 if has_marker ampdu-stock; then
-	mkdir -p /rw_data/om/iap2; : > /rw_data/om/iap2/ampdu_stock; open_smack /rw_data/om/iap2/ampdu_stock
+	mkdir -p /rw_data/om/iap2; rm -f /rw_data/om/iap2/ampdu_lowlat; : > /rw_data/om/iap2/ampdu_stock; open_smack /rw_data/om/iap2/ampdu_stock
 	consume_marker ampdu-stock
 	log "ampdu-stock: Broadcom A-MPDU/TXBF restored to bulk firmware defaults (48/64, txbf=1) - rebooting"
 	reboot_hu; exit 0
 fi
 
 if has_marker ampdu-lowlat; then
-	rm -f /rw_data/om/iap2/ampdu_stock /rw_data/om/iap2/ampdu_txaggr_on
+	mkdir -p /rw_data/om/iap2; rm -f /rw_data/om/iap2/ampdu_stock /rw_data/om/iap2/ampdu_txaggr_on; : > /rw_data/om/iap2/ampdu_lowlat; open_smack /rw_data/om/iap2/ampdu_lowlat
 	consume_marker ampdu-lowlat
-	log "ampdu-lowlat: Broadcom low-latency projection profile enabled (default: ampdu_txaggr=0, ampdu_rxaggr=1, 8/16, txbf=0) - rebooting"
+	log "ampdu-lowlat: Broadcom opt-in low-latency projection profile enabled (ampdu_txaggr=0, ampdu_rxaggr=1, 8/16, txbf=0) - rebooting"
 	reboot_hu; exit 0
 fi
 

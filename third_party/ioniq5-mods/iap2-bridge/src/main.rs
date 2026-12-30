@@ -1118,7 +1118,7 @@ fn spawn_aa_nav_reader(sock_path: &str, tx: mpsc::UnboundedSender<String>) {
     }
     log!("hud(aa): listening on {path} for Android Auto navigation updates");
     tokio::spawn(async move {
-        let mut buf = vec![0u8; 16384];
+        let mut buf = vec![0u8; 32768];
         loop {
             match sock.recv(&mut buf).await {
                 Ok(n) if n > 0 => {
@@ -2841,6 +2841,18 @@ async fn run(mut c: conf::Conf) {
             if wired_cp_now {
                 log!("wired USB CarPlay active (ncm0/wired.active) - pausing wireless CarPlay Bluetooth bringup");
                 bt_watch.cancel_pending();
+                let had_wireless_cp = session.is_some() || tun.is_some() || vbtd_cp_proj_mac.is_some();
+                if let Some(mut old_tun) = tun.take() {
+                    let _ = old_tun.shutdown().await;
+                }
+                tun_at = None;
+                if session.take().is_some() || had_wireless_cp {
+                    log!("wired USB CarPlay active - tearing down active/mid-bringup wireless CarPlay session");
+                    hud.end("wired USB CarPlay active");
+                    np.reset();
+                    let _ = aa::request_ctrl_disconnect(&c.cp_ctrl_sock, "CarPlay").await;
+                    set_vbtd_cp_projection_state(&conn, &adapters, &mut vbtd_cp_proj_mac, None, false).await;
+                }
             } else {
                 log!("wired USB CarPlay ended - resuming wireless CarPlay Bluetooth bringup");
             }
@@ -4082,7 +4094,7 @@ async fn run(mut c: conf::Conf) {
                 }
             }
             _ = hud_tick.tick() => {
-                hud.tick();
+                hud.tick_with_session(tun.is_some());
                 if c.mode.has_carplay()
                     && session.is_some()
                     && tun.is_none()

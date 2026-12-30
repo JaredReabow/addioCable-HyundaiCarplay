@@ -240,11 +240,33 @@ static int diag_enabled(void) { return access(DIAG_FLAG, F_OK) == 0; }
  *     session so HTTPHeader_AddFieldF keeps stock AirTunes/320.17.6 and iap2bt stands down on
  *     Bluetooth instead of colliding with wired USB CarPlay. */
 #define WIRED_ACTIVE_FLAG CPAAC_RUNDIR "/wired.active"
+#ifndef WIRED_NCM0_CARRIER_PATH
+#define WIRED_NCM0_CARRIER_PATH "/sys/class/net/ncm0/carrier"
+#endif
 static uintptr_t g_wired_info_tid;
 static int g_wired_active;
+static int g_session_wireless;
 static int session_is_wireless(void *session);
 static void mark_wired_session(void *session, int write_flag);
 static void clear_wired_session(void *session, const char *why);
+static int wired_ncm0_up(void)
+{
+	int fd = open(WIRED_NCM0_CARRIER_PATH, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return 0;
+	char c = 0;
+	ssize_t n = read(fd, &c, 1);
+	close(fd);
+	return n == 1 && c == '1';
+}
+static int wired_active_now(void)
+{
+	if (__atomic_load_n(&g_wired_active, __ATOMIC_ACQUIRE)) return 1;
+	return wired_ncm0_up();
+}
+static int wired_passthrough_now(void)
+{
+	return wired_active_now() && !__atomic_load_n(&g_session_wireless, __ATOMIC_ACQUIRE);
+}
 static int in_wired_info(void)
 {
 	uintptr_t tid = __atomic_load_n(&g_wired_info_tid, __ATOMIC_ACQUIRE);
@@ -1018,7 +1040,7 @@ EXPORT int32_t TXTRecordSetValue(void *txt, const char *key, uint8_t len, const 
 	static TxtSetFn real;
 	if (!real) real = (TxtSetFn)next("TXTRecordSetValue");
 	if (!real) return -65540;	/* kDNSServiceErr_BadParam */
-	if (!key || disabled()) return real(txt, key, len, value);
+	if (!key || disabled() || wired_passthrough_now()) return real(txt, key, len, value);
 	if (strcmp(key, "deviceid") == 0 && len == 17 && value && memcmp(value, "00:00:00:00:00:00", 17) == 0) {
 		char buf[256] = {0}, dev[18];
 		int fd = open(IDS_FILE, O_RDONLY | O_CLOEXEC);
@@ -5680,8 +5702,7 @@ __attribute__((visibility("hidden"), used)) const char *srv_arg(const char *name
 {
 	resolve_addf_real();
 	if (g_srcvers[0] && name && fmt && strcmp(name, "Server") == 0 && strcmp(fmt, "AirTunes/%s") == 0 && !disabled()) {
-		if (__atomic_load_n(&g_wired_active, __ATOMIC_ACQUIRE) &&
-		    !__atomic_load_n(&g_session_wireless, __ATOMIC_ACQUIRE))
+		if (wired_passthrough_now())
 			return arg;
 		static int said;
 		if (!said++) L("RTSP Server header: AirTunes/%s -> AirTunes/%s", arg ? arg : "?", g_srcvers);
@@ -6423,7 +6444,7 @@ EXPORT int32_t _AudioStreamSetProperty(void *stream, const void *prop, const voi
 	static StreamSetFn real;
 	if (!real) real = (StreamSetFn)next("_AudioStreamSetProperty");
 	if (!real) return ERR_FORMAT;
-	if (audio_disabled() || !value || !is_type(prop, "streamType")) return real(stream, prop, value);
+	if (audio_disabled() || wired_passthrough_now() || !value || !is_type(prop, "streamType")) return real(stream, prop, value);
 	int64_t (*get)(const void *, int32_t *) = (int64_t (*)(const void *, int32_t *))dlsym(RTLD_DEFAULT, "CFGetInt64");
 	void *(*mk)(int64_t) = (void *(*)(int64_t))dlsym(RTLD_DEFAULT, "CFNumberCreateInt64");
 	void (*rel)(const void *) = (void (*)(const void *))dlsym(RTLD_DEFAULT, "CFRelease");
@@ -7133,7 +7154,7 @@ EXPORT int connect(int fd, const struct sockaddr *addr, socklen_t len)
 		if (max_path > sizeof u->sun_path) max_path = sizeof u->sun_path;
 		if (u->sun_path[0] != '\0' && strnlen(u->sun_path, max_path) == 15 &&
 		    memcmp(u->sun_path, "/tmp/iAp2Socket", 15) == 0) {
-			if (!disabled() && access(NP_DOWN, F_OK) == 0) {
+			if (!disabled() && !wired_passthrough_now() && access(NP_DOWN, F_OK) == 0) {
 				/* carplay_iAP2.service uses Type=simple, so AppProjection can race
 				 * iAP2Service-2.0 binding /tmp/iAp2Socket. Pass real connect errors
 				 * back for up to NP_CONNECT_GRACE_MS so AppProjection's native 50 ms
@@ -8217,6 +8238,38 @@ int cpaac_carplay_session_active(void)
 	return __atomic_load_n(&g_session_wireless, __ATOMIC_ACQUIRE);
 }
 
+static int is_wireless_rtsp_peer(const struct sockaddr_storage *local,
+				 const struct sockaddr_storage *peer,
+				 unsigned int wlan0_idx, unsigned int ncm0_idx,
+				 int sess_is_wl)
+{
+	if (!local || !peer) return 0;
+	if (peer->ss_family == AF_INET) {
+		uint32_t ip = ntohl(((const struct sockaddr_in *)peer)->sin_addr.s_addr);
+		if ((ip >> 24) == 127 || (ip & 0xFFFF0000u) == 0xA9FE0000u) return 0;
+		return (ip & 0xFFFFFF00u) == 0x0A2A0000u;
+	}
+	if (peer->ss_family == AF_INET6) {
+		const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)peer;
+		const uint8_t *b = s6->sin6_addr.s6_addr;
+		if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) return 0;
+		if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
+			if (b[12] == 127 || (b[12] == 169 && b[13] == 254)) return 0;
+			return (b[12] == 10 && b[13] == 42 && b[14] == 0);
+		}
+		uint32_t lscope = (local->ss_family == AF_INET6)
+			? ((const struct sockaddr_in6 *)local)->sin6_scope_id : 0;
+		if (ncm0_idx != 0 && (s6->sin6_scope_id == ncm0_idx || lscope == ncm0_idx))
+			return 0;
+		if (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) {
+			return wlan0_idx != 0
+				? (s6->sin6_scope_id == wlan0_idx || lscope == wlan0_idx)
+				: (sess_is_wl && s6->sin6_scope_id == 0);
+		}
+	}
+	return 0;
+}
+
 int cpaac_teardown_wireless_session(void)
 {
 	int cleared_wl = 0;
@@ -8241,6 +8294,7 @@ int cpaac_teardown_wireless_session(void)
 	int ds_cfd = ds_shutdown_session(NULL);
 
 	unsigned int wlan0_idx = if_nametoindex("wlan0");
+	unsigned int ncm0_idx = if_nametoindex("ncm0");
 	int shut_count = 0;
 	DIR *dir = opendir("/proc/self/fd");
 	if (dir) {
@@ -8270,26 +8324,7 @@ int cpaac_teardown_wireless_session(void)
 
 			if (getpeername(fd, (struct sockaddr *)&peer, &plen) != 0) continue;
 
-			int is_wl_peer = 0;
-			if (peer.ss_family == AF_INET) {
-				uint32_t ip = ntohl(((struct sockaddr_in *)&peer)->sin_addr.s_addr);
-				if ((ip >> 24) == 127) continue;
-				if ((ip & 0xFFFFFF00u) == 0x0A2A0000u || sess_is_wl) is_wl_peer = 1;
-			} else if (peer.ss_family == AF_INET6) {
-				const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)&peer;
-				const uint8_t *b = s6->sin6_addr.s6_addr;
-				if (IN6_IS_ADDR_LOOPBACK(&s6->sin6_addr)) continue;
-				if (IN6_IS_ADDR_V4MAPPED(&s6->sin6_addr)) {
-					if (b[12] == 127) continue;
-					if ((b[12] == 10 && b[13] == 42 && b[14] == 0) || sess_is_wl) is_wl_peer = 1;
-				} else if (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr)) {
-					if ((wlan0_idx != 0 && s6->sin6_scope_id == wlan0_idx) || sess_is_wl)
-						is_wl_peer = 1;
-				} else if (sess_is_wl) {
-					is_wl_peer = 1;
-				}
-			}
-			if (is_wl_peer) {
+			if (is_wireless_rtsp_peer(&local, &peer, wlan0_idx, ncm0_idx, sess_is_wl)) {
 				if (shutdown(fd, SHUT_RDWR) == 0) shut_count++;
 			}
 		}

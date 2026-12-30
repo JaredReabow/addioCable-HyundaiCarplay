@@ -73,7 +73,7 @@ chmod +x "$TMP/fake_wl"
 		[ "$_seq" = "$_want" ] || { echo "FAIL: apply_wl_ap_pre $_mode order: got '$_seq', want '$_want'"; exit 1; }
 	}
 	no_vht_wanted() { return 1; }; ht40_only_wanted() { return 0; }
-	check_wl_order ht40 0 1 0x3
+	check_wl_order ht40 1 1 0x3
 	no_vht_wanted() { return 0; }; ht40_only_wanted() { return 0; }
 	check_wl_order novht 0 0 0x1
 	no_vht_wanted() { return 1; }; ht40_only_wanted() { return 1; }

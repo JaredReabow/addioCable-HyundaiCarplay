@@ -9,8 +9,8 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 {
 	awk '/^static pthread_mutex_t g_pairing_mu/ { on = 1 } /^EXPORT int32_t PairingSessionDeriveKey/ { on = 0 } on { print }' "$SRC"
-	for f in 'EXPORT int32_t PairingSessionDeriveKey' 'static void forget_setup' 'static void end_tracked_session' 'int cpaac_teardown_wireless_session'; do
-		awk -v f="$f" 'index($0, f) == 1 { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
+	for f in 'EXPORT int32_t PairingSessionDeriveKey' 'static void forget_setup' 'static void end_tracked_session' 'static int is_wireless_rtsp_peer' 'int cpaac_teardown_wireless_session'; do
+		F="$f" awk 'index($0, ENVIRON["F"]) == 1 { on = 1 } on { print } on && /^}/ { exit }' "$SRC"
 	done
 } > "$TMP/code.inc"
 grep -q '^int cpaac_teardown_wireless_session' "$TMP/code.inc" || { echo "FAIL: could not take the code out of $SRC"; exit 1; }

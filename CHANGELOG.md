@@ -6,6 +6,13 @@ Notable changes to `addioCable` (wireless CarPlay and Android Auto for Linux Gen
 
 - Aligns the stable All-in-One build guard with release publication: any hyphenated version is a pre-release, including `preview` suffixes. Stable tags refuse pre-release IONIQ Tools before its build and AIO packaging; pre-release tags can bundle them.
 
+## v1.2.105-beta6 (2026-12-29)
+
+- Wireless CarPlay 5 GHz Wi-Fi restoration (`#197`, `#115`): restores `40 MHz VHT` (`p2p_go_ht40=1` + `p2p_go_vht=1`, `bw_cap=0x3`, `vhtmode=1`) as the automatic default on European units (keeping `80 MHz VHT` outside Europe and explicit `20 MHz` via `no_vht`), fixes `ht40`/`vht80` vs `no_vht` precedence, makes `ampdu_lowlat` opt-in, and drops subnet-wide `rto_min 180ms` while keeping Android Auto `:5288` socket-level scan resilience.
+- Cluster & HUD turn-by-turn navigation (`ioniqApp#150`): detects 3Gen clusters on Hyundai Tucson `NX4` (`-dt:3` + `CANService`), upgrades early-boot `-dt:3`/`-dt:4` fallbacks once `CANService` spawns, strips oversized inline PNG `cue_icon` payloads from Android Auto `0x8006` navigation packets (Google Maps roundabouts and ABRP), prevents premature `aa_rich_nav` latches, keeps Apple Maps HUD/ETA guidance alive across >10 min highway stretches, and emits `0xFF` ETA sentinels on 2D clusters (`0x1E7`).
+- Driver profile switching & wired USB (`ncm0`) isolation: prevents Use-After-Free crashes in `CAndroidAutoMain::deinit()` and stopped GStreamer audio pipelines, releases Android Auto audio focus (`0x4D`) so FM/DAB radio stays unmuted across profile switches, reads per-profile `user_no` split-screen settings, and tears down active wireless CarPlay cleanly when plugging in wired USB CarPlay without touching `ncm0` sockets.
+- Bundles `IONIQ Tools v2.9.0-beta6` in the pre-release All-in-One USB packages and adds a 10-vehicle CI regression matrix (`tests/vehicle-matrix.sh`) plus `Kona`, `Sportage`, and `Genesis` hotspot auto-naming.
+
 ## v1.2.105-beta4 (2026-12-29)
 
 - Wireless Android Auto multi-band Wi-Fi scan resilience (`#61`):

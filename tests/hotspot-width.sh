@@ -1,6 +1,6 @@
 #!/bin/sh
-# ht40-on, vht80-on and no-vht on the stick: each must leave only its own width behind. no_vht wins over the other
-# two in iap2_bridge.sh, so a leftover one keeps the hotspot at 20 MHz while the log says 40 or 80.
+# ht40-on, vht80-on and no-vht on the stick: each must leave only its own width behind,
+# and iap2_bridge.sh must check vht80/ht40 before no_vht so explicit upgrades are never shadowed.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 TMP=$(mktemp -d)

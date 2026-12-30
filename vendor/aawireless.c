@@ -1874,7 +1874,12 @@ long _ZN13TransportBase16setIOErrorStatusEb(void *self, unsigned char status)
 
 static void aaw_night_lock(void);
 static void aaw_night_unlock(void);
+static void aaw_stop_tracked_audio_pipes(void);
 static int  g_aa_applied_night = -1;
+static uint64_t g_aam_deinit_gen = 0;
+static uint64_t g_aam_deinit_done_gen = 0;
+static int      g_aam_invalidated = 0;
+static uint64_t g_aam_deinit_ms = 0;
 
 static long aaw_hook_aam_deinit(void *self)
 {
@@ -1883,13 +1888,29 @@ static long aaw_hook_aam_deinit(void *self)
 		fn = (AamDeinitFn)resolve_lhu_real_sym("_ZN16CAndroidAutoMain6deinitEv");
 		if (fn) __atomic_store_n(&g_real_aam_deinit, fn, __ATOMIC_RELEASE);
 	}
+	/* Mark CAndroidAutoMain invalidated BEFORE fn(self) frees CAndroidAutoMain/DeviceManager
+	 * (e.g. during driver profile switch), shut down :5288 synchronously, and stop tracked AA
+	 * GStreamer audio pipelines so AudioManager releases 0x4D focus cleanly for AppEURadio. */
+	__atomic_store_n(&g_aam_invalidated, 1, __ATOMIC_RELEASE);
+	uint64_t gen = __atomic_add_fetch(&g_aam_deinit_gen, 1ull, __ATOMIC_ACQ_REL);
+	__atomic_store_n(&g_aam_deinit_ms, (uint64_t)aaw_mono_ms(), __ATOMIC_RELEASE);
 	if (__atomic_load_n(&g_aaw_hooks_active, __ATOMIC_ACQUIRE)) {
-		cpaac_log_ext("aaw-diag: CAndroidAutoMain::deinit() called");
+		cpaac_log_ext("aaw-diag: CAndroidAutoMain::deinit() called (gen=%llu)",
+			      (unsigned long long)gen);
 	}
+	int tfd = __atomic_exchange_n(&g_aa_tcp_fd, -1, __ATOMIC_ACQ_REL);
+	if (tfd >= 0 && is_aa_5288_sock(tfd)) {
+		(void)shutdown(tfd, SHUT_RDWR);
+	}
+	aaw_stop_tracked_audio_pipes();
 	aaw_night_lock();
 	__atomic_store_n(&g_aa_applied_night, -1, __ATOMIC_RELEASE);
 	aaw_ack_reset_all();
+	aaw_nav_send("S\t0\n", 4);
+	aaw_np_on_disconnect();
+	aa_ev_on_disconnect();
 	long rc = fn ? fn(self) : 0L;
+	__atomic_store_n(&g_aam_deinit_done_gen, gen, __ATOMIC_RELEASE);
 	aaw_night_unlock();
 	return rc;
 }
@@ -2710,6 +2731,11 @@ static int aaw_hook_gst_element_set_state(void *element, int state)
 					if (state <= 2 /* GST_STATE_NULL / GST_STATE_READY */) {
 						aap_clear_rebuf_for_pipe_locked(element);
 					}
+					if (state == 1 /* GST_STATE_NULL */) {
+						/* AudioPlayer::stopPipeline() unrefs/frees the pipeline right after
+						 * GST_STATE_NULL; drop the tracked pointer immediately to prevent UAF. */
+						g_aap_audio_pipes[i].pipe = NULL;
+					}
 				} else if (g_aap_audio_pipes[i].playing) {
 					already_playing = 1;
 				}
@@ -2737,6 +2763,39 @@ static int aaw_hook_gst_element_set_state(void *element, int state)
 		}
 	}
 	return fn(element, state);
+}
+
+static void aaw_stop_tracked_audio_pipes(void)
+{
+	void *pipes[4] = { NULL, NULL, NULL, NULL };
+	int np = 0;
+	pthread_mutex_lock(&g_aap_gst_mu);
+	for (int i = 0; i < 4; i++) {
+		if (g_aap_audio_pipes[i].pipe != NULL) {
+			if (g_aap_audio_pipes[i].playing != 0) {
+				pipes[np++] = g_aap_audio_pipes[i].pipe;
+			}
+			g_aap_audio_pipes[i].pipe = NULL;
+			g_aap_audio_pipes[i].playing = 0;
+		}
+	}
+	memset(g_aap_rebuf_slots, 0, sizeof(g_aap_rebuf_slots));
+	pthread_mutex_unlock(&g_aap_gst_mu);
+
+	if (np == 0) return;
+	GstSetStateFn fn = __atomic_load_n(&g_real_gst_set_state, __ATOMIC_ACQUIRE);
+	if (!fn) {
+		fn = (GstSetStateFn)dlsym(RTLD_DEFAULT, "gst_element_set_state");
+		if (fn && !aaw_is_self_addr((const void *)fn)) {
+			__atomic_store_n(&g_real_gst_set_state, fn, __ATOMIC_RELEASE);
+		}
+	}
+	if (!fn || aaw_is_self_addr((const void *)fn)) return;
+	for (int i = 0; i < np; i++) {
+		if (ptr_plausible(pipes[i])) {
+			(void)fn(pipes[i], 1 /* GST_STATE_NULL */);
+		}
+	}
 }
 
 /* Flush ultra-short (< 10-frame) guidance/notification chimes immediately on EOS so widening
@@ -4256,7 +4315,17 @@ static int pcl_aa_split_wanted(void)
 		return -1;
 	}
 	memset(buf, 0, sizeof(buf));
-	rc = pcl_read(0, "APP_SETTING_CONNECTIVITY_ANDROID_AUTO_SS", 0, 0, buf, (unsigned int)(sizeof(buf) - 1));
+	unsigned int user_no = 0;
+	if (pcl_read(0, "APP_SETTING_PROFILE_CURRENT_DRIVER", 0, 0, buf, (unsigned int)(sizeof(buf) - 1)) > 0) {
+		buf[sizeof(buf) - 1] = '\0';
+		char *endp = NULL;
+		long drv = strtol((const char *)buf, &endp, 10);
+		if (endp != (char *)buf && drv > 0 && drv <= 8) {
+			user_no = (unsigned int)drv;
+		}
+	}
+	memset(buf, 0, sizeof(buf));
+	rc = pcl_read(0, "APP_SETTING_CONNECTIVITY_ANDROID_AUTO_SS", user_no, 0, buf, (unsigned int)(sizeof(buf) - 1));
 	pthread_mutex_unlock(&pcl_mu);
 	if (rc <= 0) return -1;
 	buf[sizeof(buf) - 1] = '\0';
@@ -4634,6 +4703,143 @@ void _ZN13MessageRouter24queueOutgoingUnencryptedEhPvm(
 	fn(router, ch, buf, len);
 }
 
+/* Strip inline PNG bitmap bytes (NavigationStep field 5 cue_icon & NavigationLane image fields)
+ * from GAL 0x8006 NavigationNotification so multi-step RHD roundabouts and CarAppService apps
+ * like ABRP (10-30 KB raw) shrink to < 1 KB and never get dropped before reaching hud.rs. */
+#define AAW_NAV_RAW_MAX 65536u
+#define AAW_NAV_OUT_MAX 8192u
+
+static int aaw_strip_nav_notification_images(const uint8_t *in, size_t in_len, PbBuf *out)
+{
+	if (!in || !out) return -1;
+	size_t pos = 0;
+	PbField top;
+	int rc;
+	unsigned step_cnt = 0;
+	while ((rc = pb_next(in, in_len, &pos, &top)) > 0) {
+		if (top.field == 1 && top.wt == 2) {
+			if (step_cnt >= 8) continue;
+			step_cnt++;
+			PbBuf step_out;
+			pb_buf_init(&step_out);
+			size_t spos = 0;
+			PbField sf;
+			int src;
+			while ((src = pb_next(top.bytes, top.blen, &spos, &sf)) > 0) {
+				if ((sf.field == 1 || sf.field == 2 || sf.field == 4) && sf.wt == 2) {
+					pb_buf_bytes(&step_out, sf.field, sf.bytes, sf.blen);
+				} else if (sf.field == 3 && sf.wt == 2) {
+					PbBuf lane_out;
+					pb_buf_init(&lane_out);
+					size_t lpos = 0;
+					PbField lf;
+					int lrc;
+					while ((lrc = pb_next(sf.bytes, sf.blen, &lpos, &lf)) > 0) {
+						if (lf.field == 1 && lf.wt == 2) {
+							pb_buf_bytes(&lane_out, 1, lf.bytes, lf.blen);
+						}
+					}
+					if (lrc < 0 || lane_out.oom) {
+						pb_buf_free(&lane_out);
+						pb_buf_free(&step_out);
+						return -1;
+					}
+					if (lane_out.len > 0) {
+						pb_buf_bytes(&step_out, 3, lane_out.data, lane_out.len);
+					}
+					pb_buf_free(&lane_out);
+				}
+				/* Field 5 (cue_icon PNG) and any unknown > 4 fields are stripped. */
+			}
+			if (src < 0 || step_out.oom) {
+				pb_buf_free(&step_out);
+				return -1;
+			}
+			pb_buf_bytes(out, 1, step_out.data, step_out.len);
+			pb_buf_free(&step_out);
+		} else if (top.field == 2 && top.wt == 2) {
+			PbBuf dst_out;
+			pb_buf_init(&dst_out);
+			size_t dpos = 0;
+			PbField df;
+			int drc;
+			while ((drc = pb_next(top.bytes, top.blen, &dpos, &df)) > 0) {
+				if ((df.field == 1 || df.field == 2) && df.wt == 2) {
+					pb_buf_bytes(&dst_out, df.field, df.bytes, df.blen);
+				}
+			}
+			if (drc < 0 || dst_out.oom) {
+				pb_buf_free(&dst_out);
+				return -1;
+			}
+			if (dst_out.len > 0) {
+				pb_buf_bytes(out, 2, dst_out.data, dst_out.len);
+			}
+			pb_buf_free(&dst_out);
+		}
+	}
+	if (rc < 0 || out->oom) return -1;
+	return 0;
+}
+
+static void aaw_nav_emit_hex(uint16_t msg_id, const uint8_t *proto, size_t plen)
+{
+	if (plen > AAW_NAV_RAW_MAX) {
+		cpaac_log_ext("aaw-nav: 0x%04x raw payload too large (%zu B > %u B) - dropped",
+			      (unsigned)msg_id, plen, (unsigned)AAW_NAV_RAW_MAX);
+		return;
+	}
+	PbBuf stripped;
+	pb_buf_init(&stripped);
+	const uint8_t *send_buf = proto;
+	size_t send_len = plen;
+	if (msg_id == 0x8006 && plen > 0) {
+		if (aaw_strip_nav_notification_images(proto, plen, &stripped) == 0 && !stripped.oom) {
+			send_buf = stripped.data ? stripped.data : proto;
+			send_len = stripped.len;
+			if (plen > 4096) {
+				static unsigned long strip_log_cnt = 0;
+				if (__atomic_add_fetch(&strip_log_cnt, 1ul, __ATOMIC_RELAXED) <= 5) {
+					cpaac_log_ext("aaw-nav: stripped 0x8006 images (%zu B -> %zu B)",
+						      plen, send_len);
+				}
+			}
+		}
+	}
+	if (send_len > AAW_NAV_OUT_MAX) {
+		cpaac_log_ext("aaw-nav: 0x%04x payload too large after strip (%zu B -> %zu B > %u B) - dropped",
+			      (unsigned)msg_id, plen, send_len, (unsigned)AAW_NAV_OUT_MAX);
+		pb_buf_free(&stripped);
+		return;
+	}
+	static const char hex_lut[] = "0123456789abcdef";
+	char *pkt = (char *)malloc(4 + send_len * 2 + 2);
+	if (pkt != NULL) {
+		pkt[0] = 'N';
+		pkt[1] = (msg_id == 0x8006) ? '6' : '7';
+		pkt[2] = '\t';
+		size_t o = 3;
+		for (size_t i = 0; i < send_len; i++) {
+			uint8_t b = send_buf[i];
+			pkt[o++] = hex_lut[b >> 4];
+			pkt[o++] = hex_lut[b & 0x0Fu];
+		}
+		pkt[o++] = '\n';
+		pkt[o] = '\0';
+		aaw_nav_send(pkt, o);
+		free(pkt);
+	}
+	pb_buf_free(&stripped);
+	static unsigned long n6_cnt = 0, n7_cnt = 0;
+	unsigned long c = (msg_id == 0x8006)
+		? __atomic_add_fetch(&n6_cnt, 1ul, __ATOMIC_RELAXED)
+		: __atomic_add_fetch(&n7_cnt, 1ul, __ATOMIC_RELAXED);
+	if (c <= 3) {
+		cpaac_log_ext("aaw-nav: rx 0x%04x #%lu (%zu B -> %zu B)",
+			      (unsigned)msg_id, c, plen, send_len);
+	}
+}
+
 __attribute__((visibility("default")))
 int _ZN24NavigationStatusEndpoint12routeMessageEhtRK10shared_ptrI8IoBufferE(
 	void *self, uint8_t ch, uint16_t msg_id, const void *io_sp)
@@ -4693,33 +4899,7 @@ int _ZN24NavigationStatusEndpoint12routeMessageEhtRK10shared_ptrI8IoBufferE(
 						return 0;
 					}
 				} else if (msg_id == 0x8006 || msg_id == 0x8007) {
-					if (plen <= 4096) {
-						static const char hex_lut[] = "0123456789abcdef";
-						char *pkt = (char *)malloc(4 + plen * 2 + 2);
-						if (pkt != NULL) {
-							pkt[0] = 'N';
-							pkt[1] = (msg_id == 0x8006) ? '6' : '7';
-							pkt[2] = '\t';
-							size_t o = 3;
-							for (size_t i = 0; i < plen; i++) {
-								uint8_t b = proto[i];
-								pkt[o++] = hex_lut[b >> 4];
-								pkt[o++] = hex_lut[b & 0x0Fu];
-							}
-							pkt[o++] = '\n';
-							pkt[o] = '\0';
-							aaw_nav_send(pkt, o);
-							free(pkt);
-						}
-						static unsigned long n6_cnt = 0, n7_cnt = 0;
-						unsigned long c = (msg_id == 0x8006)
-							? __atomic_add_fetch(&n6_cnt, 1ul, __ATOMIC_RELAXED)
-							: __atomic_add_fetch(&n7_cnt, 1ul, __ATOMIC_RELAXED);
-						if (c <= 3) {
-							cpaac_log_ext("aaw-nav: rx 0x%04x #%lu (%zu B)",
-								      (unsigned)msg_id, c, plen);
-						}
-					}
+					aaw_nav_emit_hex(msg_id, proto, plen);
 					return 0;
 				} else if (msg_id == 0x8008) {
 					return 0;
@@ -4823,6 +5003,10 @@ static void request_aa_foreground_if_ready(const AawSyms *syms, const char *tag)
 {
 	if (!syms || !syms->invoke_method) return;
 	if (access(AAW_NO_AUTOFG_FLAG, F_OK) == 0) return;
+	uint64_t deinit_ms = __atomic_load_n(&g_aam_deinit_ms, __ATOMIC_ACQUIRE);
+	if (deinit_ms > 0 && (aaw_mono_ms() - (double)deinit_ms) < 5000.0) {
+		return;
+	}
 	double up_s = aaw_uptime_sec();
 	if (up_s < 45.0) return;
 
@@ -4950,6 +5134,12 @@ static void *aaw_thread(void *arg)
 	}
 	void *dm = get_device_manager(aa_main, syms.p_dm_cb);
 	if (dm && syms.set_wifi_svc) syms.set_wifi_svc(dm, 1);
+	__atomic_store_n(&g_aam_invalidated, 0, __ATOMIC_RELEASE);
+	uint64_t seen_deinit_gen = __atomic_load_n(&g_aam_deinit_gen, __ATOMIC_ACQUIRE);
+	void *last_freed_aa_main = NULL;
+	int saw_null_after_deinit = 0;
+	double reinit_invoke_ms = 0.0;
+	int reinit_invoke_cnt = 0;
 	cpaac_log_ext("aaw: CAndroidAutoMain=%p DeviceManager=%p initialized", aa_main, dm);
 
 	unlink(AAW_SOCK_PATH);
@@ -5060,8 +5250,110 @@ static void *aaw_thread(void *arg)
 			pfds[idx_pty].revents = 0;
 		}
 
-		int pr = poll(pfds, (nfds_t)nfds, (pty_m >= 0 || reconn_first_ms > 0.0) ? 100 : 500);
+		int pr = poll(pfds, (nfds_t)nfds, (aa_main == NULL || pty_m >= 0 || reconn_first_ms > 0.0) ? 100 : 500);
 		if (pr < 0 && errno == EINTR) continue;
+
+		/* -1. Profile-switch / CAndroidAutoMain::deinit() lifecycle guard:
+		 * Check BEFORE touching aa_main or dm (zero Use-After-Free!). If deinit ran or
+		 * *syms.p_aa_main became NULL / changed, drop stale fds without calling into freed
+		 * CAndroidAutoMain memory, then cleanly re-bootstrap the new profile's aa_main. */
+		{
+			uint64_t cur_gen = __atomic_load_n(&g_aam_deinit_gen, __ATOMIC_ACQUIRE);
+			int inv = __atomic_load_n(&g_aam_invalidated, __ATOMIC_ACQUIRE);
+			void *live_aam = *syms.p_aa_main;
+			if (aa_main != NULL && (inv || cur_gen != seen_deinit_gen || live_aam != aa_main)) {
+				cpaac_log_ext("aaw: CAndroidAutoMain invalidated (old=%p live=%p gen=%llu->%llu) - dropping local state without UAF",
+					      aa_main, live_aam,
+					      (unsigned long long)seen_deinit_gen,
+					      (unsigned long long)cur_gen);
+				last_freed_aa_main = aa_main;
+				saw_null_after_deinit = (live_aam == NULL);
+				aa_main = NULL;
+				dm = NULL;
+				seen_deinit_gen = cur_gen;
+				reinit_invoke_ms = aaw_mono_ms();
+				reinit_invoke_cnt = 0;
+				if (rfcomm_fd >= 0) { close(rfcomm_fd); rfcomm_fd = -1; }
+				if (pty_m >= 0) { close(pty_m); pty_m = -1; }
+				close_aa_rx_seq(&rx_seq_fd);
+				pty_hup = 0;
+				pty_path[0] = '\0';
+				was_established = 0;
+				fg_retry_done = 0;
+				established_at_ms = 0.0;
+				handover_deadline_ms = 0.0;
+				last_split_chk_ms = 0.0;
+				split_last_want = -1;
+				split_bounced_for = -1;
+				wired_seen = 0;
+				wired_gone = 0;
+				__atomic_store_n(&g_aa_sdr_has_1080p, -1, __ATOMIC_RELEASE);
+				pty_to_bt.off = pty_to_bt.len = 0;
+				bt_to_pty.off = bt_to_pty.len = 0;
+				unlink(AAW_ACTIVE_FILE);
+				unlink(AAW_RX_SEQ_FILE);
+				unlink(AAW_HANDOVER_FILE);
+			}
+			if (aa_main == NULL) {
+				double now_re = aaw_mono_ms();
+				if (live_aam == NULL) saw_null_after_deinit = 1;
+				uint64_t done_gen = __atomic_load_n(&g_aam_deinit_done_gen, __ATOMIC_ACQUIRE);
+				/* Wait for deinit() to finish and a fresh non-NULL CAndroidAutoMain to appear
+				 * (handles allocator address reuse via saw_null_after_deinit). */
+				if (live_aam != NULL && done_gen == seen_deinit_gen &&
+				    (!inv || saw_null_after_deinit || live_aam != last_freed_aa_main)) {
+					aa_main = live_aam;
+					seen_deinit_gen = __atomic_load_n(&g_aam_deinit_gen, __ATOMIC_ACQUIRE);
+					__atomic_store_n(&g_aam_invalidated, 0, __ATOMIC_RELEASE);
+					if (syms.set_aa_setting) syms.set_aa_setting(aa_main, 1);
+					if (access(CPAAC_RUNDIR "/aa.no_tbt", F_OK) != 0) {
+						enable_nav_status_service(aa_main);
+					}
+					dm = get_device_manager(aa_main, syms.p_dm_cb);
+					if (dm && syms.set_wifi_svc) syms.set_wifi_svc(dm, 1);
+					cpaac_log_ext("aaw: re-bootstrapped CAndroidAutoMain=%p DeviceManager=%p after profile switch",
+						      aa_main, dm);
+				} else if (reinit_invoke_cnt < 3 && (now_re - reinit_invoke_ms) >= (reinit_invoke_cnt == 0 ? 600.0 : 2000.0)) {
+					void *caap = __atomic_load_n(&g_caap_ctrl, __ATOMIC_ACQUIRE);
+					if (caap && syms.invoke_method) {
+						QGenArg z = { NULL, NULL };
+						if (access(AAW_CPAAC_OFF_FLAG, F_OK) != 0 &&
+						    access(AAW_NOSPLIT_RECONN_FLAG, F_OK) != 0) {
+							int st_off = 11;
+							QGenArg a0 = { "int", &st_off };
+							(void)syms.invoke_method(caap, "onStandbyStatus", 2,
+										 z, a0, z, z, z, z, z, z, z, z, z);
+						}
+						unsigned char ok = syms.invoke_method(caap, "onStartAAPInterface", 2,
+										      z, z, z, z, z, z, z, z, z, z, z);
+						cpaac_log_ext("aaw: post-deinit re-bootstrap invokeMethod(CAAPCtrl=%p, onStartAAPInterface) -> %u",
+							      caap, (unsigned)ok);
+					}
+					reinit_invoke_ms = now_re;
+					reinit_invoke_cnt++;
+				}
+				/* Still drain ctrl/srv sockets cleanly while waiting for the new profile. */
+				if (pr > 0 && idx_ctrl >= 0 && (pfds[idx_ctrl].revents & POLLIN)) {
+					int cfd = accept4(ctrl_fd, NULL, NULL, SOCK_CLOEXEC);
+					if (cfd >= 0) {
+						char cmd[64] = "";
+						struct pollfd cp = { cfd, POLLIN, 0 };
+						if (poll(&cp, 1, 100) > 0) {
+							ssize_t n = read(cfd, cmd, sizeof(cmd) - 1);
+							if (n > 0) cmd[n] = '\0';
+						}
+						if (strncmp(cmd, "DISCONNECT", 10) == 0) (void)send(cfd, "OK\n", 3, MSG_NOSIGNAL);
+						else (void)send(cfd, "DEAD\n", 5, MSG_NOSIGNAL);
+						close(cfd);
+					}
+				}
+				if (pr > 0 && idx_srv >= 0 && (pfds[idx_srv].revents & POLLIN)) {
+					int cfd = accept4(srv_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+					if (cfd >= 0) close(cfd);
+				}
+				continue;
+			}
+		}
 
 		/* 0a. Debounced live Wireless AA reconnect trigger (/run/iap2bt/aa.reconn, Issue #148):
 		 * wait ~1.2 s after the last DPI change/write so rapid +/- taps coalesce into one bounce. */
@@ -5350,8 +5642,14 @@ static void *aaw_thread(void *arg)
 			}
 		}
 
-		/* 5. Periodic session state check */
+		/* 5. Periodic session state check (re-verify aa_main before any C++ call) */
 		aaw_np_poll_refresh(aaw_mono_ms());
+		if (aa_main == NULL ||
+		    __atomic_load_n(&g_aam_invalidated, __ATOMIC_ACQUIRE) ||
+		    __atomic_load_n(&g_aam_deinit_gen, __ATOMIC_ACQUIRE) != seen_deinit_gen ||
+		    *syms.p_aa_main != aa_main) {
+			continue;
+		}
 		wired_aa_watch(&syms, aa_main, &wired_seen, &wired_gone);
 		if (pty_m < 0) {
 			pty_hup = 0;

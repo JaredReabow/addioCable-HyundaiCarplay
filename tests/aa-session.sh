@@ -56,6 +56,7 @@ void *repl(Str *s, size_t o, size_t n, const char *c, size_t l) SYM("_ZNSt7__cxx
 void *repl(Str *s, size_t o, size_t n, const char *c, size_t l) { if (l > 15) s->p = malloc(l + 1); memcpy(s->p, c, l); s->p[l] = 0; s->n = l; return s; }
 void del(void *p) SYM("_ZdlPv"); void del(void *p) { free(p); }
 extern void test_engine(void *);
+extern long _ZN16CAndroidAutoMain6deinitEv(void *);
 
 static int bad;
 static void check(int ok, const char *w) { printf("%s: %s\n", ok ? "ok" : "FAIL", w); fflush(stdout); bad |= !ok; }
@@ -102,6 +103,19 @@ int main(void) {
 	check(ends(2500) == 1, "the cable is pulled: the guidance ends once");
 	a = dial(R "aa_spp.sock"); usleep(300000); est = 1; type = WIFI;
 	check(waitfile(R "aa.active"), "wireless works after the cable");
+
+	/* Driver profile switch: CAndroidAutoMain::deinit() frees old aa_main, then new profile creates a fresh one */
+	static long aam2[4];
+	_ZN16CAndroidAutoMain6deinitEv(aam);
+	mainp = NULL; est = 0; type = NONE; id.n = 0;
+	usleep(400000);
+	close(a);
+	check(size(R "aa.active") < 0, "profile switch deinit clears active session without UAF");
+	mainp = aam2;
+	usleep(400000);
+	a = dial(R "aa_spp.sock"); usleep(300000); est = 1; type = WIFI;
+	check(waitfile(R "aa.active"), "wireless AA recovers cleanly on new profile after deinit");
+	close(a);
 	return bad;
 }
 E3
